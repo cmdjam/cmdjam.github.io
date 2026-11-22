@@ -3,6 +3,7 @@
 // so it runs the same in the page and under `node --test`.
 
 export const UNITS = ['day', 'week', 'month'];
+export const DURATION_UNITS = ['day', 'week'];   // a call's consequence runs for N days or weeks
 
 // The moment `amount` units after `t`, in local calendar terms (DST-safe). A month step
 // clamps to the end of a shorter month: 31 Jan + 1 month is 28/29 Feb, not 2/3 Mar.
@@ -95,7 +96,48 @@ export function ruleStatus(rule, strikes, now) {
   };
 }
 
-// The rule's story, newest first: strikes (flagged once expired) and enforcements.
+// ---- Consequences with a duration ----------------------------------------------------------
+// A call may have `duration: { amount, unit }`. Enforcing it records `until` on the enforcement
+// (addPeriod from the enforcement moment); Extend moves `until` (each step kept in `extensions`)
+// and End early records `endedAt`. None of this touches the count or re-arming above.
+
+// When an enforcement's consequence stops running: the earlier of `until` and an early end, or
+// null for an enforcement without a duration.
+export function consequenceEnd(e) {
+  if (e.until == null) return null;
+  return e.endedAt != null ? Math.min(e.endedAt, e.until) : e.until;
+}
+
+// Whether the consequence of enforcement `e` is running at `now`.
+export function inForce(e, now) {
+  const end = consequenceEnd(e);
+  return end != null && e.at <= now && now < end;
+}
+
+// Every consequence running at `now` on a rule, soonest end first: [{ call, enforcement, until }].
+export function inForceOn(rule, now) {
+  const out = [];
+  for (const call of rule.calls) {
+    for (const e of call.enforcements) if (inForce(e, now)) out.push({ call, enforcement: e, until: consequenceEnd(e) });
+  }
+  return out.sort((a, b) => a.until - b.until);
+}
+
+// Calendar days from `now`'s date to `until`'s date in local time: 0 means it ends today.
+// Rounding absorbs the 23- or 25-hour day of a DST change.
+export function daysLeft(until, now) {
+  const day = t => { const d = new Date(t); return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime(); };
+  return Math.max(0, Math.round((day(until) - day(now)) / 864e5));
+}
+
+export function describeDuration(duration) {
+  if (!duration) return '';
+  return `${duration.amount} ${duration.amount === 1 ? duration.unit : duration.unit + 's'}`;
+}
+
+// The rule's story, newest first: strikes (flagged once expired), enforcements and what became
+// of a timed consequence (extended, ended early, served).
+const KIND_ORDER = { served: 0, ended: 1, extended: 2, enforced: 3, strike: 4 };
 export function history(rule, strikes, now) {
   const out = [];
   for (const s of ruleStrikes(rule, strikes)) {
@@ -103,9 +145,16 @@ export function history(rule, strikes, now) {
     out.push({ kind: 'strike', at: s.at, strike: s, expiresAt: x, expired: x <= now });
   }
   for (const call of rule.calls) {
-    for (const e of call.enforcements) out.push({ kind: 'enforced', at: e.at, call, enforcement: e });
+    for (const e of call.enforcements) {
+      out.push({ kind: 'enforced', at: e.at, call, enforcement: e });
+      for (const x of e.extensions || []) if (x.at <= now) out.push({ kind: 'extended', at: x.at, call, enforcement: e, extension: x });
+      const end = consequenceEnd(e);
+      if (end == null || end > now) continue;
+      if (e.endedAt != null && e.endedAt < e.until) out.push({ kind: 'ended', at: e.endedAt, call, enforcement: e });
+      else out.push({ kind: 'served', at: e.until, call, enforcement: e });
+    }
   }
-  return out.sort((a, b) => b.at - a.at || (a.kind === 'enforced' ? -1 : 1));
+  return out.sort((a, b) => b.at - a.at || KIND_ORDER[a.kind] - KIND_ORDER[b.kind]);
 }
 
 export function describeExpiry(expiry) {

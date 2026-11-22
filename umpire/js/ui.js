@@ -27,6 +27,14 @@ export function fmtDate(t, now = Date.now()) {
   return d.toLocaleDateString(undefined, opts);
 }
 
+// "Fri 20 Nov" (with the year when it isn't this year's): the day a consequence ends.
+export function fmtDay(t, now = Date.now()) {
+  const d = new Date(t);
+  const opts = { weekday: 'short', day: 'numeric', month: 'short' };
+  if (d.getFullYear() !== new Date(now).getFullYear()) opts.year = 'numeric';
+  return d.toLocaleDateString(undefined, opts);
+}
+
 export function fmtDateTime(t, now = Date.now()) {
   return `${fmtDate(t, now)}, ${new Date(t).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}`;
 }

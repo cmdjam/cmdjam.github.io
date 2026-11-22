@@ -9,7 +9,7 @@
 import * as R from './rules.js';
 import { load, save, normalize, uid, COLOURS } from './store.js';
 import { PIN_KEY, isPin, makePin, checkPin, loadPin, savePin, needsPin, unlockedAfterRoute, relockOnReturn, NO_TRIES, afterWrongPin, pinBlocked } from './pin.js';
-import { h, fmtDate, fmtDateTime, localInputValue, plural, strikeMarks, nextLine, callLadder } from './ui.js';
+import { h, fmtDate, fmtDay, fmtDateTime, localInputValue, plural, strikeMarks, nextLine, callLadder } from './ui.js';
 
 let data = load();
 const app = document.getElementById('app');
@@ -220,15 +220,75 @@ function deleteStrike(s) {
 }
 
 async function enforce(r, call) {
+  const runs = call.duration ? R.addPeriod(Date.now(), call.duration.amount, call.duration.unit) : null;
   const fd = await ask(`Enforce: ${call.consequence}`, [
     h('p', { class: 'muted small' }, `${r.name} · ${child(r.childId).name} reached ${plural(call.threshold, 'strike')}. Enforcing records the call; the strikes keep counting.`),
+    runs ? h('p', { class: 'small' }, `Runs for ${R.describeDuration(call.duration)}, until ${fmtDay(runs)}.`) : null,
     h('label', null, 'Note (optional)', h('input', { name: 'note', placeholder: 'e.g. told them at dinner, starts Monday' })),
   ], 'Enforce', 'enforce');
   if (!fd) return;
   const e = { at: Date.now(), note: String(fd.get('note')).trim() };
+  if (call.duration) e.until = R.addPeriod(e.at, call.duration.amount, call.duration.unit);
   call.enforcements.push(e);
   commit();
   toast('Call enforced', [['Undo', () => { call.enforcements = call.enforcements.filter(x => x !== e); commit(); }]]);
+}
+
+// A running consequence: stop it now, with a note. Recorded as endedAt (the until stays).
+async function endEarly(call, e) {
+  const fd = await ask(`End early: ${call.consequence}`, [
+    h('p', { class: 'muted small' }, `It was due to run until ${fmtDay(e.until)}. Ending it early is kept in the history.`),
+    h('label', null, 'Note (optional)', h('input', { name: 'note', placeholder: 'e.g. apologised and tidied up' })),
+  ], 'End now');
+  if (!fd) return;
+  e.endedAt = Date.now();
+  e.endNote = String(fd.get('note')).trim();
+  commit();
+  toast('Ended early', [['Undo', () => { delete e.endedAt; delete e.endNote; commit(); }]]);
+}
+
+// A running consequence: push its end back by N days or weeks, with a note.
+async function extend(call, e) {
+  const fd = await ask(`Extend: ${call.consequence}`, [
+    h('p', { class: 'muted small' }, `Now runs until ${fmtDay(e.until)}.`),
+    h('div', { class: 'row' },
+      h('label', null, 'By', h('input', { type: 'number', name: 'amount', min: 1, max: 999, value: 1, required: true })),
+      h('label', null, 'Unit', h('select', { name: 'unit' }, R.DURATION_UNITS.map(u => h('option', { value: u }, u + 's')))),
+    ),
+    h('label', null, 'Note (optional)', h('input', { name: 'note', placeholder: 'e.g. argued about it' })),
+  ], 'Extend');
+  if (!fd) return;
+  const amount = Math.round(+fd.get('amount'));
+  const unit = String(fd.get('unit'));
+  if (!(amount >= 1) || !R.DURATION_UNITS.includes(unit)) return;
+  const x = { at: Date.now(), from: e.until, until: R.addPeriod(e.until, Math.min(amount, 999), unit), note: String(fd.get('note')).trim() };
+  e.extensions = [...(e.extensions || []), x];
+  e.until = x.until;
+  commit();
+  toast(`Extended until ${fmtDay(x.until)}`, [['Undo', () => {
+    e.extensions = e.extensions.filter(y => y !== x);
+    if (!e.extensions.length) delete e.extensions;
+    e.until = x.from;
+    commit();
+  }]]);
+}
+
+// "No tablet · in force until Fri 20 Nov" lines for a rule's running consequences. `forChild`:
+// the scoreboard wording, with the days left.
+function inForceLines(r, now, { forChild = false, actions = false } = {}) {
+  const running = R.inForceOn(r, now);
+  if (!running.length) return null;
+  return h('ul', { class: 'in-force' }, running.map(({ call, enforcement, until }) => {
+    const left = R.daysLeft(until, now);
+    const tail = forChild ? ` · ${left === 0 ? 'ends today' : plural(left, 'day') + ' left'}` : '';
+    return h('li', null,
+      h('span', { class: 'what' }, h('strong', null, call.consequence), ` · in force until ${fmtDay(until, now)}${tail}`),
+      actions ? h('span', { class: 'row' },
+        h('button', { class: 'icon small', onclick: () => extend(call, enforcement) }, 'Extend'),
+        h('button', { class: 'icon small', onclick: () => endEarly(call, enforcement) }, 'End early'),
+      ) : null,
+    );
+  }));
 }
 
 function deleteEnforcement(call, e) {
@@ -247,7 +307,7 @@ async function copyRule(r) {
   if (!fd) return;
   const copy = {
     ...r, id: uid(), childId: String(fd.get('child')), archived: false, createdAt: Date.now(),
-    calls: r.calls.map(c => ({ id: uid(), threshold: c.threshold, consequence: c.consequence, enforcements: [] })),
+    calls: r.calls.map(c => ({ id: uid(), threshold: c.threshold, consequence: c.consequence, ...(c.duration ? { duration: { ...c.duration } } : {}), enforcements: [] })),
   };
   data.rules.push(copy);
   commit();
@@ -277,6 +337,7 @@ function ruleCard(r, now) {
       strikeMarks(st),
       r.archived ? null : h('button', { class: 'strike', onclick: () => addStrike(r) }, '+ Strike'),
     ),
+    inForceLines(r, now),
     st.due.length ? st.due.map(d => dueBanner(r, d)) : h('div', { class: 'next muted' }, nextLine(st)),
   );
 }
@@ -303,6 +364,7 @@ function boardView() {
     const archived = rules.filter(r => r.archived);
     const visible = rules.filter(r => !r.archived || showArchived.has(c.id));
     const toggle = () => { showArchived.has(c.id) ? showArchived.delete(c.id) : showArchived.add(c.id); render(); };
+    const running = rules.flatMap(r => R.inForceOn(r, now)).sort((a, b) => a.until - b.until);
     return h('section', { class: 'player' },
       h('div', { class: 'player-head' },
         h('span', { class: 'dot', style: { background: c.colour } }),
@@ -310,6 +372,8 @@ function boardView() {
         h('a', { class: 'btn', href: '#/board/' + c.id, title: `${c.name}'s read-only scoreboard` }, 'Scoreboard'),
         h('a', { class: 'btn', href: '#/new/' + c.id }, '+ Rule'),
       ),
+      running.length ? h('p', { class: 'small in-force-sum' }, h('strong', null, 'In force: '),
+        running.map(x => `${x.call.consequence} until ${fmtDay(x.until, now)}`).join(' · ')) : null,
       visible.length ? visible.map(r => ruleCard(r, now)) : h('p', { class: 'muted small' }, 'No rules yet.'),
       archived.length ? h('button', { class: 'link small', onclick: toggle }, showArchived.has(c.id) ? 'Hide archived' : `Show ${plural(archived.length, 'archived rule')}`) : null,
     );
@@ -334,6 +398,7 @@ function scoreboardView(c) {
         strikeMarks(st, { big: true }),
         h('div', { class: 'next' }, `${plural(st.count, 'live strike')} · ${nextLine(st)}`),
         drop != null ? h('div', { class: 'small muted' }, `Next strike drops off ${fmtDateTime(drop, now)}`) : null,
+        inForceLines(r, now, { forChild: true }),
         st.calls.length ? callLadder(st) : null,
       );
     }) : h('section', { class: 'card empty' }, h('p', { class: 'muted' }, 'No rules right now. Clean sheet!')),
@@ -358,6 +423,7 @@ function ruleView(r) {
       h('div', { class: 'small muted' }, R.describeExpiry(r.expiry), r.archived ? ' · Archived' : ''),
       strikeMarks(st, { big: true }),
       h('div', { class: 'next' }, `${plural(st.count, 'live strike')} · ${nextLine(st)}`),
+      inForceLines(r, now, { actions: true }),
       r.archived ? null : h('div', { class: 'row' },
         h('button', { class: 'strike', onclick: () => addStrike(r) }, '+ Strike now'),
         h('button', { onclick: () => logStrikeWithDetails(r) }, 'Strike with date or note…'),
@@ -378,12 +444,28 @@ function ruleView(r) {
 }
 
 function historyItem(r, e, now) {
+  const timed = { served: ['Served: ', null], ended: ['Ended early: ', 'endNote'], extended: ['Extended: ', null] }[e.kind];
+  if (timed) {
+    const note = e.kind === 'extended' ? e.extension.note : timed[1] ? e.enforcement[timed[1]] : '';
+    const when = e.kind === 'extended' ? `${fmtDateTime(e.at, now)} · now until ${fmtDay(e.extension.until, now)}`
+      : e.kind === 'ended' ? `${fmtDateTime(e.at, now)} · was due to run until ${fmtDay(e.enforcement.until, now)}`
+      : fmtDateTime(e.at, now);
+    return h('li', { class: 'enforced ' + e.kind },
+      h('span', { class: 'ico', 'aria-hidden': 'true' }, e.kind === 'extended' ? '+' : '■'),
+      h('div', { class: 'body' },
+        h('div', null, h('strong', null, timed[0]), e.call.consequence),
+        h('div', { class: 'when' }, when),
+        note ? h('div', { class: 'note' }, note) : null,
+      ),
+    );
+  }
   if (e.kind === 'enforced') {
+    const first = e.enforcement.extensions?.length ? e.enforcement.extensions[0].from : e.enforcement.until;
     return h('li', { class: 'enforced' },
       h('span', { class: 'ico', 'aria-hidden': 'true' }, '✔'),
       h('div', { class: 'body' },
         h('div', null, h('strong', null, 'Enforced: '), e.call.consequence),
-        h('div', { class: 'when' }, fmtDateTime(e.at, now)),
+        h('div', { class: 'when' }, fmtDateTime(e.at, now) + (first != null ? ` · to run until ${fmtDay(first, now)}` : '')),
         e.enforcement.note ? h('div', { class: 'note' }, e.enforcement.note) : null,
       ),
       h('button', { class: 'icon', 'aria-label': 'Remove enforcement', onclick: () => deleteEnforcement(e.call, e.enforcement) }, 'Remove'),
@@ -406,7 +488,7 @@ function historyItem(r, e, now) {
 // New or edit. The form works on a draft and writes back on Save.
 function editView(existing, childId) {
   const draft = existing
-    ? { name: existing.name, childId: existing.childId, expiry: existing.expiry && { ...existing.expiry }, calls: existing.calls.map(c => ({ ...c })) }
+    ? { name: existing.name, childId: existing.childId, expiry: existing.expiry && { ...existing.expiry }, calls: existing.calls.map(c => ({ ...c, duration: c.duration && { ...c.duration } })) }
     : { name: '', childId, expiry: null, calls: [{ id: uid(), threshold: 3, consequence: '', enforcements: [] }] };
 
   const callsBox = h('div', { class: 'stack' });
@@ -415,8 +497,20 @@ function editView(existing, childId) {
       h('label', null, 'Strikes', h('input', { type: 'number', min: 1, max: 999, value: c.threshold, required: true, oninput: e => { c.threshold = Math.round(+e.target.value); } })),
       h('label', null, i === 0 ? 'Call (consequence)' : 'Then', h('input', { value: c.consequence, required: true, placeholder: i === 0 ? 'e.g. hot school lunches instead' : 'e.g. no packed lunch all term', oninput: e => { c.consequence = e.target.value; } })),
       h('button', { type: 'button', class: 'icon', 'aria-label': 'Remove call', disabled: draft.calls.length === 1, onclick: () => { draft.calls.splice(i, 1); drawCalls(); } }, '✕'),
+      durationEdit(c),
     )));
   };
+  // How long the consequence runs: blank for a one-off, else N days or weeks.
+  function durationEdit(c) {
+    const set = () => {
+      const n = Math.round(+num.value);
+      if (num.value === '' || !(n >= 1)) delete c.duration;
+      else c.duration = { amount: Math.min(n, 999), unit: unitSel.value };
+    };
+    const num = h('input', { type: 'number', min: 1, max: 999, value: c.duration ? c.duration.amount : '', placeholder: '–', 'aria-label': 'Runs for', oninput: set });
+    const unitSel = h('select', { 'aria-label': 'Unit', onchange: set }, R.DURATION_UNITS.map(u => h('option', { value: u, selected: c.duration && c.duration.unit === u }, u + 's')));
+    return h('div', { class: 'row duration' }, h('span', { class: 'small muted' }, 'Runs for (optional)'), num, unitSel);
+  }
   drawCalls();
 
   const amount = h('input', { type: 'number', min: 1, max: 999, value: draft.expiry ? draft.expiry.amount : 4, oninput: e => { if (draft.expiry) draft.expiry.amount = Math.round(+e.target.value); } });

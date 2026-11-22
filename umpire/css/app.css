@@ -191,3 +191,12 @@ body.scoreboard .brand{cursor:default;}
 /* Parent PIN */
 .lock .row{justify-content:center;}
 .pin-input{width:8ch;max-width:100%;text-align:center;letter-spacing:.3em;font-size:20px;}
+
+/* Consequences with a duration: what is in force now */
+.call-edit .duration{grid-column:1/-1;gap:8px;}
+.call-edit .duration input{width:5.5em;}
+.in-force{list-style:none;margin:0;padding:0;display:grid;gap:6px;}
+.in-force li{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:8px 10px;border-radius:10px;border:1px solid var(--hair);border-left:4px solid var(--ok);font-size:14px;}
+.in-force li .what{flex:1;min-width:180px;}
+.in-force-sum{margin:0 0 8px;}
+.history li.served .body,.history li.ended .body{opacity:.8;}
