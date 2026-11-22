@@ -6,7 +6,7 @@
 <title>Expense Mosaic</title>
 <meta name="description" content="Collect receipts into a mosaic you can annotate, total and print." />
 <meta name="theme-color" content="#ECEFF3" />
-<meta name="app-version" content="1.2.0 (2d4be1e59364)" />
+<meta name="app-version" content="1.2.1 (a66bb9180664)" />
 <link rel="manifest" href="manifest.webmanifest" />
 <link rel="icon" href="icons/icon.svg" type="image/svg+xml" />
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
@@ -500,6 +500,11 @@
       w:+x.w || 1, h:+x.h || 1, mime:"", edit:x.edit && edited ? x.edit : null, fromPdf:!!x.fromPdf, added:+x.added || Date.now() };
   }
 
+  // pdf.js not loading (offline before it is cached, cdnjs unreachable) is transient: the file is
+  // fine, so a shared one stays stashed for the next launch. Marked on the error, not its message.
+  function pdfLoadError(msg){ var e = new Error(msg); e.pdfjsLoad = true; return e; }
+  function isRetryableAddError(e){ return !!(e && e.pdfjsLoad === true); }
+
   // ---------- state ----------
   var S = { batches:[], batch:null, items:[], urls:{} };
   var ui = { batchId:null, tile:220, captions:true, print:{ cols:3, summary:true, pageBreak:false, captions:true } };
@@ -692,7 +697,7 @@
       s.crossOrigin = "anonymous"; // a CORS response, so the service worker can cache it for offline use
       s.src = PDFJS_BASE + "pdf.min.js";
       s.onload = function(){
-        if(!window.pdfjsLib){ rej(new Error("pdf.js failed to load")); return; }
+        if(!window.pdfjsLib){ pdfjsP = null; rej(pdfLoadError("pdf.js failed to load")); return; }
         // Fetch the worker here and hand pdf.js a blob URL: a cross-origin worker script loads
         // from inside a worker, out of the service worker's reach, so it would not work offline.
         var workerUrl = PDFJS_BASE + "pdf.worker.min.js";
@@ -700,7 +705,7 @@
           .then(function(b){ return URL.createObjectURL(b); }, function(){ return workerUrl; })
           .then(function(src){ window.pdfjsLib.GlobalWorkerOptions.workerSrc = src; res(window.pdfjsLib); });
       };
-      s.onerror = function(){ pdfjsP = null; rej(new Error("PDF support needs an internet connection (loads pdf.js)")); };
+      s.onerror = function(){ pdfjsP = null; rej(pdfLoadError("PDF support needs an internet connection (loads pdf.js)")); };
       document.head.appendChild(s);
     });
     return pdfjsP;
@@ -742,7 +747,8 @@
 
   var adding = false;
   // opts (optional): done(file) is called once a file is finished with (stored, or failed for a
-  // reason other than storage, so retrying won't help); into names the batch in the closing toast.
+  // reason other than storage or pdf.js not loading, so retrying won't help); into names the batch
+  // in the closing toast.
   // Resolves when the run is over.
   function addFiles(list, opts){
     opts = opts || {};
@@ -750,7 +756,7 @@
     if(!files.length){ toast("Nothing to add – use images (JPG, PNG…) or PDFs.", true); return Promise.resolve(); }
     if(adding){ toast("Still adding the previous files…", true); return Promise.resolve(); }
     adding = true; askPersist();
-    var added = [], failed = [], fi = 0, b = S.batch;
+    var added = [], failed = [], kept = [], fi = 0, b = S.batch;
     var last = S.items.length ? S.items[S.items.length-1].order : 0;
 
     function store(src, name){
@@ -785,14 +791,18 @@
           }
           throw e;
         }
+        if(opts.done && isRetryableAddError(e)){ kept.push(f.name || "PDF"); return false; }   // stays stashed
         failed.push((f.name||"image") + (/heic|heif/i.test(f.name+f.type) ? " (HEIC isn't supported by this browser – export it as JPEG)" : " (" + (e && e.message || e) + ")"));
-      }).then(function(){ if(opts.done) opts.done(f); }).then(next);
+      }).then(function(finished){ if(opts.done && finished !== false) opts.done(f); }).then(next);
     }
     return next().catch(storageErr).then(function(){
       adding = false;
       b.updated = Date.now(); putBatch(b).catch(function(){});
       render();
-      if(failed.length) toast("Couldn't add: " + failed.join("; "), true, 9000);
+      var msg = [];
+      if(failed.length) msg.push("Couldn't add: " + failed.join("; "));
+      if(kept.length) msg.push("Couldn't add " + kept.join(", ") + " yet (PDF support didn't load) – kept, will retry when online.");
+      if(msg.length) toast(msg.join(" "), true, 9000);
       else toast("Added " + added.length + " receipt" + (added.length===1?"":"s") + (opts.into ? " to " + opts.into : "") + ".");
       if(added.length===1 && added[0].fromPdf) openCrop(added[0]);   // single PDF page: offer to snip right away
       else if(added.length===1) openViewer(S.items.indexOf(added[0]));
