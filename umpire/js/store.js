@@ -49,6 +49,12 @@ function normEnforcement(e) {
   return out;
 }
 
+// A rule's optional earned pardon: one strike can come off after N clean days (1-365).
+function normPardonAfter(v) {
+  const n = Math.round(num(v) || 0);
+  return n >= 1 ? { pardonAfter: Math.min(n, 365) } : {};
+}
+
 function normCall(c) {
   if (!c || typeof c !== 'object') return null;
   const threshold = Math.round(num(c.threshold) || 0);
@@ -84,13 +90,20 @@ export function normalize(raw) {
       name: str(r.name, 120) || 'Rule',
       expiry: normExpiry(r.expiry),
       calls: (Array.isArray(r.calls) ? r.calls : []).map(normCall).filter(Boolean),
+      ...normPardonAfter(r.pardonAfter),
       archived: r.archived === true,
       createdAt: num(r.createdAt) ?? Date.now(),
     }));
   const ruleIds = new Set(rules.map(r => r.id));
   const strikes = (Array.isArray(d.strikes) ? d.strikes : [])
     .filter(s => s && typeof s === 'object' && ruleIds.has(s.ruleId) && num(s.at) !== null)
-    .map(s => ({ id: id(s.id), ruleId: s.ruleId, at: s.at, note: str(s.note, 500) }));
+    .map(s => {
+      const out = { id: id(s.id), ruleId: s.ruleId, at: s.at, note: str(s.note, 500) };
+      // A pardon: optional, never before the strike itself.
+      const p = num(s.pardonedAt);
+      if (p !== null && p >= s.at) { out.pardonedAt = p; out.pardonNote = str(s.pardonNote, 500); }
+      return out;
+    });
   return { children, rules, strikes };
 }
 

@@ -26,13 +26,20 @@ export function expiresAt(strike, rule) {
   return rule.expiry ? addPeriod(strike.at, rule.expiry.amount, rule.expiry.unit) : Infinity;
 }
 
+// When a strike stops counting: the earlier of its expiry and its pardon (`pardonedAt`). A pardon
+// behaves like an early expiry, so the count, call states and re-arming need no special cases.
+export function strikeEnd(strike, rule) {
+  const x = expiresAt(strike, rule);
+  return strike.pardonedAt != null ? Math.min(x, strike.pardonedAt) : x;
+}
+
 export function ruleStrikes(rule, strikes) {
   return strikes.filter(s => s.ruleId === rule.id).sort((a, b) => a.at - b.at);
 }
 
-// Strikes counting at time t: logged at or before t and not yet expired.
+// Strikes counting at time t: logged at or before t and not yet expired or pardoned.
 export function liveStrikes(rule, strikes, t) {
-  return ruleStrikes(rule, strikes).filter(s => s.at <= t && expiresAt(s, rule) > t);
+  return ruleStrikes(rule, strikes).filter(s => s.at <= t && strikeEnd(s, rule) > t);
 }
 
 // When the next live strike drops off: the soonest expiry among strikes counting at `now`, or
@@ -56,15 +63,15 @@ export function lastEnforcement(call) {
 }
 
 // A call's last enforcement still stands while the count has stayed at or above its threshold
-// ever since. The count only falls when a strike expires, so checking the enforcement moment
-// and each expiry after it is enough. When it falls below, the call re-arms: its history stays,
+// ever since. The count only falls when a strike expires or is pardoned, so checking the
+// enforcement moment and each strike end (strikeEnd) after it is enough. When it falls below, the call re-arms: its history stays,
 // and it is due again once the count climbs back.
 export function enforcementStands(rule, call, strikes, now) {
   const last = lastEnforcement(call);
   if (!last || last.at > now) return false;
   if (countAt(rule, strikes, last.at) < call.threshold) return false;
   for (const s of ruleStrikes(rule, strikes)) {
-    const x = expiresAt(s, rule);
+    const x = strikeEnd(s, rule);
     if (x > last.at && x <= now && countAt(rule, strikes, x) < call.threshold) return false;
   }
   return true;
@@ -94,6 +101,45 @@ export function ruleStatus(rule, strikes, now) {
     overLimit: calls.length ? Math.max(0, count - top) : 0,
     limit: top,
   };
+}
+
+// ---- Pardons ------------------------------------------------------------------------------
+// A parent can pardon a live strike (`pardonedAt`, `pardonNote`): it stops counting from then on
+// and stays in the history. A rule may offer an earned pardon after `pardonAfter` clean days;
+// it is only ever offered, never applied by itself.
+
+// Whole days (local calendar, DST-safe) from `from` to `now`: 1 once the same clock time comes
+// round the next day.
+export function wholeDays(from, now) {
+  if (now <= from) return 0;
+  const a = new Date(from), b = new Date(now);
+  let n = Math.round((new Date(b.getFullYear(), b.getMonth(), b.getDate()) - new Date(a.getFullYear(), a.getMonth(), a.getDate())) / 864e5);
+  if (addPeriod(from, n, 'day') > now) n--;
+  return Math.max(0, n);
+}
+
+// Clean days on a rule at `now`: whole days since the later of its last strike and its last
+// pardon, so one clean run earns one pardon. null before the rule has any strike.
+export function cleanDays(rule, strikes, now) {
+  let since = null;
+  for (const s of ruleStrikes(rule, strikes)) {
+    if (s.at <= now) since = Math.max(since ?? -Infinity, s.at);
+    if (s.pardonedAt != null && s.pardonedAt <= now) since = Math.max(since ?? -Infinity, s.pardonedAt);
+  }
+  return since == null ? null : wholeDays(since, now);
+}
+
+// Progress toward an earned pardon, or null when the rule offers none or nothing is live to
+// pardon: { clean, needed, left, earned }.
+export function pardonProgress(rule, strikes, now) {
+  if (!rule.pardonAfter || !countAt(rule, strikes, now)) return null;
+  const clean = cleanDays(rule, strikes, now) ?? 0;
+  const needed = rule.pardonAfter;
+  return { clean, needed, left: Math.max(0, needed - clean), earned: clean >= needed };
+}
+
+export function describePardon(rule) {
+  return rule.pardonAfter ? `One strike comes off after ${rule.pardonAfter} clean ${rule.pardonAfter === 1 ? 'day' : 'days'}` : '';
 }
 
 // ---- Consequences with a duration ----------------------------------------------------------
@@ -135,14 +181,16 @@ export function describeDuration(duration) {
   return `${duration.amount} ${duration.amount === 1 ? duration.unit : duration.unit + 's'}`;
 }
 
-// The rule's story, newest first: strikes (flagged once expired), enforcements and what became
-// of a timed consequence (extended, ended early, served).
-const KIND_ORDER = { served: 0, ended: 1, extended: 2, enforced: 3, strike: 4 };
+// The rule's story, newest first: strikes (flagged once expired or pardoned), pardons,
+// enforcements and what became of a timed consequence (extended, ended early, served).
+const KIND_ORDER = { served: 0, ended: 1, extended: 2, pardoned: 3, enforced: 4, strike: 5 };
 export function history(rule, strikes, now) {
   const out = [];
   for (const s of ruleStrikes(rule, strikes)) {
     const x = expiresAt(s, rule);
-    out.push({ kind: 'strike', at: s.at, strike: s, expiresAt: x, expired: x <= now });
+    const pardoned = s.pardonedAt != null && s.pardonedAt <= now && s.pardonedAt < x;
+    out.push({ kind: 'strike', at: s.at, strike: s, expiresAt: x, expired: !pardoned && x <= now, pardoned });
+    if (pardoned) out.push({ kind: 'pardoned', at: s.pardonedAt, strike: s });
   }
   for (const call of rule.calls) {
     for (const e of call.enforcements) {

@@ -219,6 +219,28 @@ function deleteStrike(s) {
   toast('Strike removed', [['Undo', () => { data.strikes.push(s); commit(); }]]);
 }
 
+// Pardon: the strike stops counting from now and stays in the history with the reason.
+async function pardonStrike(r, s) {
+  const prog = R.pardonProgress(r, data.strikes, Date.now());
+  const fd = await ask('Pardon this strike', [
+    h('p', { class: 'muted small' }, `Logged ${fmtDateTime(s.at, Date.now())}. It stops counting from now and stays in the history, marked pardoned. Use Remove instead for a strike logged by mistake.`),
+    h('label', null, 'Reason', h('input', { name: 'note', required: true, maxLength: 500, value: prog && prog.earned ? `${plural(prog.clean, 'clean day')}` : '', placeholder: 'e.g. a full week of clean lunchboxes' })),
+  ], 'Pardon');
+  if (!fd) return;
+  s.pardonedAt = Date.now();
+  s.pardonNote = String(fd.get('note')).trim();
+  commit();
+  const undo = () => { delete s.pardonedAt; delete s.pardonNote; commit(); };
+  toast('Strike pardoned', [['Undo', undo]]);
+}
+
+function removePardon(s) {
+  const was = { pardonedAt: s.pardonedAt, pardonNote: s.pardonNote };
+  delete s.pardonedAt; delete s.pardonNote;
+  commit();
+  toast('Pardon removed', [['Undo', () => { Object.assign(s, was); commit(); }]]);
+}
+
 async function enforce(r, call) {
   const runs = call.duration ? R.addPeriod(Date.now(), call.duration.amount, call.duration.unit) : null;
   const fd = await ask(`Enforce: ${call.consequence}`, [
@@ -398,6 +420,7 @@ function scoreboardView(c) {
         strikeMarks(st, { big: true }),
         h('div', { class: 'next' }, `${plural(st.count, 'live strike')} · ${nextLine(st)}`),
         drop != null ? h('div', { class: 'small muted' }, `Next strike drops off ${fmtDateTime(drop, now)}`) : null,
+        pardonLine(r, now, { forChild: true }),
         inForceLines(r, now, { forChild: true }),
         st.calls.length ? callLadder(st) : null,
       );
@@ -420,9 +443,10 @@ function ruleView(r) {
     h('section', { class: 'card stack' + (st.due.length ? ' rule-card has-due' : '') },
       h('div', { class: 'row' }, h('span', { class: 'dot', style: { background: c.colour } }), h('span', { class: 'muted small' }, c.name)),
       h('h2', { style: { fontSize: '22px' } }, r.name),
-      h('div', { class: 'small muted' }, R.describeExpiry(r.expiry), r.archived ? ' · Archived' : ''),
+      h('div', { class: 'small muted' }, R.describeExpiry(r.expiry), r.pardonAfter ? ' · ' + R.describePardon(r) : '', r.archived ? ' · Archived' : ''),
       strikeMarks(st, { big: true }),
       h('div', { class: 'next' }, `${plural(st.count, 'live strike')} · ${nextLine(st)}`),
+      pardonLine(r, now),
       inForceLines(r, now, { actions: true }),
       r.archived ? null : h('div', { class: 'row' },
         h('button', { class: 'strike', onclick: () => addStrike(r) }, '+ Strike now'),
@@ -443,7 +467,30 @@ function ruleView(r) {
   );
 }
 
+// Progress toward an earned pardon. The child sees what to aim for; the parent is told once it
+// is earned, and pardons a strike by hand (nothing comes off by itself).
+function pardonLine(r, now, { forChild = false } = {}) {
+  const p = R.pardonProgress(r, data.strikes, now);
+  if (!p) return null;
+  if (!p.earned) return h('div', { class: 'small pardon-line' }, `${plural(p.left, 'more clean day')} takes a strike off`);
+  return h('div', { class: 'small pardon-line earned' }, forChild
+    ? `${plural(p.clean, 'clean day')}: a strike can come off`
+    : h('strong', null, `Pardon earned: ${plural(p.clean, 'clean day')}. Choose a strike below and tap Pardon.`));
+}
+
 function historyItem(r, e, now) {
+  if (e.kind === 'pardoned') {
+    const s = e.strike;
+    return h('li', { class: 'pardon' },
+      h('span', { class: 'ico', 'aria-hidden': 'true' }, '↺'),
+      h('div', { class: 'body' },
+        h('div', null, h('strong', null, 'Pardoned: '), `strike from ${fmtDateTime(s.at, now)}`),
+        h('div', { class: 'when' }, fmtDateTime(e.at, now)),
+        s.pardonNote ? h('div', { class: 'note' }, s.pardonNote) : null,
+      ),
+      h('button', { class: 'icon', 'aria-label': 'Remove pardon', onclick: () => removePardon(s) }, 'Remove'),
+    );
+  }
   const timed = { served: ['Served: ', null], ended: ['Ended early: ', 'endNote'], extended: ['Extended: ', null] }[e.kind];
   if (timed) {
     const note = e.kind === 'extended' ? e.extension.note : timed[1] ? e.enforcement[timed[1]] : '';
@@ -472,14 +519,18 @@ function historyItem(r, e, now) {
     );
   }
   const s = e.strike;
-  const expiry = !r.expiry ? '' : e.expired ? ` · expired ${fmtDate(e.expiresAt, now)}` : ` · expires ${fmtDate(e.expiresAt, now)}`;
-  return h('li', { class: e.expired ? 'expired' : '' },
-    h('span', { class: 'ico', 'aria-hidden': 'true' }, h('span', { class: 'mark' + (e.expired ? '' : ' on') }, '✕')),
+  const expiry = e.pardoned ? ` · pardoned ${fmtDate(s.pardonedAt, now)}`
+    : !r.expiry ? '' : e.expired ? ` · expired ${fmtDate(e.expiresAt, now)}` : ` · expires ${fmtDate(e.expiresAt, now)}`;
+  const live = !e.pardoned && !e.expired && s.at <= now;
+  return h('li', { class: e.pardoned ? 'pardoned' : e.expired ? 'expired' : '' },
+    h('span', { class: 'ico', 'aria-hidden': 'true' }, h('span', { class: 'mark' + (live ? ' on' : '') }, '✕')),
     h('div', { class: 'body' },
-      h('div', null, h('strong', null, 'Strike')),
+      h('div', null, h('strong', { class: 'what' }, 'Strike'), e.pardoned ? h('span', { class: 'tag' }, 'Pardoned') : null),
       h('div', { class: 'when' }, fmtDateTime(s.at, now) + expiry),
       s.note ? h('div', { class: 'note' }, s.note) : null,
+      e.pardoned && s.pardonNote ? h('div', { class: 'note' }, 'Pardon: ' + s.pardonNote) : null,
     ),
+    live && !r.archived ? h('button', { class: 'icon', 'aria-label': 'Pardon strike', onclick: () => pardonStrike(r, s) }, 'Pardon') : null,
     h('button', { class: 'icon', 'aria-label': 'Edit note', onclick: () => editStrikeNote(s) }, 'Note'),
     h('button', { class: 'icon', 'aria-label': 'Remove strike', onclick: () => deleteStrike(s) }, 'Remove'),
   );
@@ -488,8 +539,8 @@ function historyItem(r, e, now) {
 // New or edit. The form works on a draft and writes back on Save.
 function editView(existing, childId) {
   const draft = existing
-    ? { name: existing.name, childId: existing.childId, expiry: existing.expiry && { ...existing.expiry }, calls: existing.calls.map(c => ({ ...c, duration: c.duration && { ...c.duration } })) }
-    : { name: '', childId, expiry: null, calls: [{ id: uid(), threshold: 3, consequence: '', enforcements: [] }] };
+    ? { name: existing.name, childId: existing.childId, expiry: existing.expiry && { ...existing.expiry }, pardonAfter: existing.pardonAfter || null, calls: existing.calls.map(c => ({ ...c, duration: c.duration && { ...c.duration } })) }
+    : { name: '', childId, expiry: null, pardonAfter: null, calls: [{ id: uid(), threshold: 3, consequence: '', enforcements: [] }] };
 
   const callsBox = h('div', { class: 'stack' });
   const drawCalls = () => {
@@ -530,7 +581,7 @@ function editView(existing, childId) {
     const thresholds = calls.map(c => c.threshold);
     if (!draft.name.trim() || !calls.length) { toast('Give the rule a name and at least one call'); return; }
     if (new Set(thresholds).size !== thresholds.length) { toast('Each call needs a different number of strikes'); return; }
-    const fields = { name: draft.name.trim(), childId: draft.childId, expiry: draft.expiry, calls: calls.map(c => ({ ...c, consequence: c.consequence.trim() })) };
+    const fields = { name: draft.name.trim(), childId: draft.childId, expiry: draft.expiry, pardonAfter: draft.pardonAfter, calls: calls.map(c => ({ ...c, consequence: c.consequence.trim() })) };
     if (existing) Object.assign(existing, fields);
     else data.rules.push({ id: uid(), archived: false, createdAt: Date.now(), ...fields });
     data = normalize(data);
@@ -546,6 +597,13 @@ function editView(existing, childId) {
       h('label', null, 'What counts as a strike?', h('input', { value: draft.name, required: true, placeholder: 'e.g. Crusts left in lunchbox', oninput: e => { draft.name = e.target.value; } })),
       h('label', null, 'Window', windowSel),
       rolling,
+      h('div', { class: 'row' },
+        h('span', { class: 'small muted' }, 'Earned pardon (optional): one strike comes off after'),
+        h('input', { type: 'number', min: 1, max: 365, value: draft.pardonAfter || '', placeholder: '–', 'aria-label': 'Clean days for an earned pardon',
+          oninput: e => { const n = Math.round(+e.target.value); draft.pardonAfter = e.target.value !== '' && n >= 1 ? Math.min(n, 365) : null; } }),
+        h('span', { class: 'small muted' }, 'clean days'),
+      ),
+      h('p', { class: 'small muted', style: { margin: 0 } }, 'The scoreboard shows the days to go. You still choose the strike and pardon it; nothing comes off by itself.'),
     ),
     h('section', { class: 'card stack' },
       h('h2', null, 'Calls'),

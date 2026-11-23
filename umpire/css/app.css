@@ -147,6 +147,12 @@ input[type=number]{width:90px;}
 .history .note{font-size:14px;margin-top:2px;white-space:pre-wrap;}
 .history li.expired .body{opacity:.55;}
 .history li.enforced .ico{color:var(--ok);}
+.history li.pardoned .body{opacity:.6;}
+.history li.pardoned .what{text-decoration:line-through;}
+.history .tag{display:inline-block;margin-left:6px;padding:0 6px;border:1px solid var(--hair);border-radius:6px;font-size:12px;}
+.history li.pardon .ico{color:var(--ok);}
+.pardon-line{color:var(--muted);}
+.pardon-line.earned{color:var(--ink);border-left:4px solid var(--ok);padding:6px 10px;border-radius:8px;background:var(--panel);}
 
 /* Rule editor */
 .call-edit{display:grid;grid-template-columns:auto 1fr auto;gap:8px;align-items:end;}
