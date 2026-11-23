@@ -151,7 +151,7 @@ function lockView() {
 let toastTimer;
 function toast(text, actions = []) {
   clearTimeout(toastTimer);
-  toastEl.replaceChildren(h('span', null, text), actions.map(([label, fn]) => h('button', { onclick: () => { hideToast(); fn(); } }, label)));
+  toastEl.replaceChildren(h('span', null, text), ...actions.map(([label, fn]) => h('button', { onclick: () => { hideToast(); fn(); } }, label)));
   toastEl.hidden = false;
   toastTimer = setTimeout(hideToast, 6000);
 }
