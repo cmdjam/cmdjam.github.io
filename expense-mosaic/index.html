@@ -6,7 +6,7 @@
 <title>Expense Mosaic</title>
 <meta name="description" content="Collect receipts into a mosaic you can annotate, total and print." />
 <meta name="theme-color" content="#ECEFF3" />
-<meta name="app-version" content="1.2.1 (a66bb9180664)" />
+<meta name="app-version" content="1.3.0 (b9f302617fcb)" />
 <link rel="manifest" href="manifest.webmanifest" />
 <link rel="icon" href="icons/icon.svg" type="image/svg+xml" />
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
@@ -203,6 +203,10 @@
   .check{display:flex;gap:8px;align-items:center;font-size:14px;}
   .check input{accent-color:var(--ink);}
   .small{font-size:12px;color:var(--muted);margin:0;}
+  .read,.sugg-note{display:flex;flex-direction:column;gap:6px;align-items:flex-start;}
+  .sugg-note{border:1px dashed var(--accent);border-radius:8px;padding:8px 10px;}
+  .sugg-tag{color:var(--accent);font-weight:700;}
+  .field.suggested input{border-style:dashed;border-color:var(--accent);}
 
   /* viewer */
   .sheet.viewer{max-width:1180px;height:calc(100vh - 32px);display:grid;grid-template-columns:1fr 320px;grid-template-rows:auto 1fr;overflow:hidden;}
@@ -360,10 +364,18 @@
     <div class="stage" id="vStage"><img id="vImg" alt="" /></div>
     <div class="side">
       <div class="body">
-        <label class="field"><span class="label">Merchant / description</span><input id="fLabel" maxlength="160" placeholder="e.g. Hotel Adlon" /></label>
+        <div class="read" id="vReadBox" hidden>
+          <button type="button" class="btn" id="vRead">Read receipt</button>
+          <p class="small">Suggests the merchant, date and amount from the PDF's own text. Reading happens on this device; nothing is uploaded. The PDF's text is kept with the receipt and included in exports.</p>
+        </div>
+        <div class="sugg-note" id="vSugg" hidden>
+          <p class="small">Fields marked <b>suggested</b> were read from the receipt. Check them, then confirm (editing a field confirms it too).</p>
+          <button type="button" class="btn" id="vConfirm">Confirm suggestions</button>
+        </div>
+        <label class="field" data-f="label"><span class="label">Merchant / description <span class="sugg-tag" hidden>· suggested</span></span><input id="fLabel" maxlength="160" placeholder="e.g. Hotel Adlon" /></label>
         <div class="row2">
-          <label class="field"><span class="label">Date</span><input id="fDate" type="date" /></label>
-          <label class="field"><span class="label">Amount</span><input id="fAmount" inputmode="decimal" placeholder="0.00" /></label>
+          <label class="field" data-f="date"><span class="label">Date <span class="sugg-tag" hidden>· suggested</span></span><input id="fDate" type="date" /></label>
+          <label class="field" data-f="amount"><span class="label">Amount <span class="sugg-tag" hidden>· suggested</span></span><input id="fAmount" inputmode="decimal" placeholder="0.00" /></label>
         </div>
         <label class="field"><span class="label">Category</span><input id="fCat" list="catList" maxlength="60" placeholder="Travel, Meals…" /></label>
         <label class="field"><span class="label">Notes</span><textarea id="fNote" placeholder="Attendees, purpose, project code…"></textarea></label>
@@ -497,7 +509,89 @@
     return { id:uid(), batchId:batchId, order: typeof x.order==="number" ? x.order : k,
       name:String(x.name||"image"), label:String(x.label||""), date:/^\d{4}-\d{2}-\d{2}$/.test(x.date) ? x.date : "",
       amount:String(x.amount==null ? "" : x.amount), category:String(x.category||""), note:String(x.note||""),
-      w:+x.w || 1, h:+x.h || 1, mime:"", edit:x.edit && edited ? x.edit : null, fromPdf:!!x.fromPdf, added:+x.added || Date.now() };
+      w:+x.w || 1, h:+x.h || 1, mime:"", edit:x.edit && edited ? x.edit : null, fromPdf:!!x.fromPdf, added:+x.added || Date.now(),
+      text:typeof x.text==="string" ? x.text.slice(0, MAX_TEXT) : "", suggested:cleanSuggested(x.suggested) };
+  }
+
+  // Receipt reading. A text PDF's page text is kept on its item (`text`) when it is added; "Read
+  // receipt" parses it into suggestions that fill only empty fields and stay marked (`suggested`,
+  // a list of field names) until the user confirms or edits them. Everything runs on the device.
+  var MAX_TEXT = 20000;
+  var SUGGEST_FIELDS = ["label","date","amount"];
+  function cleanSuggested(a){
+    return Array.isArray(a) ? SUGGEST_FIELDS.filter(function(f){ return a.indexOf(f) >= 0; }) : [];
+  }
+  // pdf.js getTextContent() items ({str, transform:[a,b,c,d,x,y], hasEOL}) to lines of text, top
+  // to bottom, left to right. Runs on one baseline (within 2pt) make one line.
+  function pdfTextFromItems(items){
+    var runs = (items||[]).filter(function(it){ return it && typeof it.str==="string" && it.transform; })
+      .map(function(it){ return { s:it.str, x:+it.transform[4] || 0, y:+it.transform[5] || 0 }; });
+    runs.sort(function(a,b){ return Math.abs(a.y-b.y) > 2 ? b.y-a.y : a.x-b.x; });
+    var lines = [], cur = null;
+    runs.forEach(function(r){
+      if(!cur || Math.abs(cur.y - r.y) > 2){ cur = { y:r.y, parts:[] }; lines.push(cur); }
+      cur.parts.push(r.s);
+    });
+    return lines.map(function(l){ return l.parts.join(" ").replace(/\s+/g," ").trim(); })
+      .filter(Boolean).join("\n").slice(0, MAX_TEXT);
+  }
+  var MONTHS = ["jan","feb","mar","apr","may","jun","jul","aug","sep","oct","nov","dec"];
+  function ymd(y, m, d){
+    y = +y; m = +m; d = +d;
+    if(y < 100) y += 2000;
+    if(y < 1990 || y > 2100 || m < 1 || m > 12 || d < 1) return null;
+    if(d > new Date(Date.UTC(y, m, 0)).getUTCDate()) return null;
+    return y + "-" + (m<10?"0":"") + m + "-" + (d<10?"0":"") + d;
+  }
+  function monthOf(w){ return MONTHS.indexOf(String(w).slice(0,3).toLowerCase()) + 1; }
+  // The first date in a line: 2026-03-14, 14/03/2026, 14.03.26, 3/14/2026 (only when the first part
+  // can't be a day), 14 Mar 2026, 14th March 2026, Mar 14, 2026. Numeric dates are day first.
+  function findDate(line){
+    var m, MON = "(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\\.?";
+    if((m = /\b(\d{4})[-\/.](\d{1,2})[-\/.](\d{1,2})\b/.exec(line))) return ymd(m[1], m[2], m[3]);
+    if((m = /\b(\d{1,2})[\/.\-](\d{1,2})[\/.\-](\d{4}|\d{2})\b/.exec(line))){
+      return +m[2] > 12 && +m[1] <= 12 ? ymd(m[3], m[1], m[2]) : ymd(m[3], m[2], m[1]);
+    }
+    if((m = new RegExp("\\b(\\d{1,2})(?:st|nd|rd|th)?[ \\-]" + MON + "[ \\-,]+(\\d{4}|\\d{2})\\b", "i").exec(line))) return ymd(m[3], monthOf(m[2]), m[1]);
+    if((m = new RegExp("\\b" + MON + " (\\d{1,2})(?:st|nd|rd|th)?,? (\\d{4})\\b", "i").exec(line))) return ymd(m[3], monthOf(m[1]), m[2]);
+    return null;
+  }
+  // Money in a line: a number with two decimals, either convention ("1,234.50", "1.234,50", "12,50").
+  function moneyIn(line){
+    var re = /(^|[^\d.,])(\d{1,3}(?:[.,\u00a0 ]\d{3})+[.,]\d{2}|\d+[.,]\d{2})(?![\d.,]*\d)/g, out = [], m;
+    while((m = re.exec(line))){ var a = parseAmount(m[2]); if(a != null) out.push(a); }
+    return out;
+  }
+  var TOTAL_RE = /\b(total|amount due|balance due|to pay|amount paid|grand total|summe|gesamt|totale|montant)\b/i;
+  var NOT_TOTAL_RE = /sub\s*-?\s*total|saving|discount|total\s+(tax|vat|items?|qty|quantity)|(tax|vat)\s+total|no\.? of items/i;
+  var NOT_MERCHANT_RE = /^(receipt|tax invoice|invoice|vat receipt|sales receipt|customer copy|merchant copy|welcome.*|thank you.*)$/i;
+  // Suggestions from receipt text: { amount, date, merchant }, each only when found. The amount is
+  // the largest on a "total" line (or the line after a lone "Total" label), not subtotals or tax.
+  function parseReceipt(text){
+    var lines = String(text||"").split(/\r?\n/).map(function(l){ return l.replace(/\s+/g," ").trim(); }).filter(Boolean);
+    var out = {}, best = null;
+    lines.forEach(function(l, i){
+      if(!TOTAL_RE.test(l) || NOT_TOTAL_RE.test(l)) return;
+      var found = moneyIn(l);
+      if(!found.length && lines[i+1] && !TOTAL_RE.test(lines[i+1])) found = moneyIn(lines[i+1]);
+      found.forEach(function(a){ if(a > 0 && (best == null || a > best)) best = a; });
+    });
+    if(best != null) out.amount = best.toFixed(2);
+    for(var i = 0; i < lines.length; i++){ var d = findDate(lines[i]); if(d){ out.date = d; break; } }
+    var name = lines.filter(function(l){ return /[a-z].*[a-z]/i.test(l) && !NOT_MERCHANT_RE.test(l); })[0];
+    if(name) out.merchant = name.slice(0, 160);
+    return out;
+  }
+  // Fills only the item's empty fields from parseReceipt's result. Returns the new values and the
+  // full list of fields still marked suggested.
+  function applySuggestions(item, sug){
+    var fields = {}, suggested = cleanSuggested(item.suggested);
+    [["label","merchant"],["date","date"],["amount","amount"]].forEach(function(p){
+      if(String(item[p[0]]||"").trim() || !sug[p[1]]) return;
+      fields[p[0]] = sug[p[1]];
+      if(suggested.indexOf(p[0]) < 0) suggested.push(p[0]);
+    });
+    return { fields:fields, suggested:cleanSuggested(suggested) };
   }
 
   // pdf.js not loading (offline before it is cached, cdnjs unreachable) is transient: the file is
@@ -730,10 +824,14 @@
           c.width = Math.floor(vp.width); c.height = Math.floor(vp.height);
           var ctx = c.getContext("2d");
           ctx.fillStyle = "#fff"; ctx.fillRect(0,0,c.width,c.height);
+          var text = "";
           return page.render({ canvasContext:ctx, viewport:vp }).promise.then(function(){
+            // The page's own text, for "Read receipt" (the PDF itself isn't kept). Scans have none.
+            return page.getTextContent().then(function(tc){ text = pdfTextFromItems(tc.items); }, function(){});
+          }).then(function(){
             return canvasBlob(c, "image/jpeg", 0.92);
           }).then(function(b){
-            out.push({ blob:b, w:c.width, h:c.height, name:file.name + (n>1 ? " · p" + i : "") });
+            out.push({ blob:b, w:c.width, h:c.height, name:file.name + (n>1 ? " · p" + i : ""), text:text });
             return next();
           });
         });
@@ -760,7 +858,7 @@
     var last = S.items.length ? S.items[S.items.length-1].order : 0;
 
     function store(src, name){
-      var item = { id:uid(), batchId:b.id, order:(last += 1), name:name, label:"", date:"", amount:"", category:"", note:"", w:src.w, h:src.h, mime:src.blob.type, edit:null, fromPdf:!!src.fromPdf, added:Date.now() };
+      var item = { id:uid(), batchId:b.id, order:(last += 1), name:name, label:"", date:"", amount:"", category:"", note:"", w:src.w, h:src.h, mime:src.blob.type, edit:null, fromPdf:!!src.fromPdf, added:Date.now(), text:src.text || "", suggested:[] };
       return run(["items","blobs"], "readwrite", function(t){
         t.objectStore("items").put(item);
         t.objectStore("blobs").put({ id:item.id, orig:src.blob, img:src.blob });
@@ -1009,17 +1107,49 @@
     $("#vNext").disabled = idx===S.items.length-1;
     $("#fLabel").value = i.label; $("#fDate").value = i.date; $("#fAmount").value = i.amount;
     $("#fCat").value = i.category; $("#fNote").value = i.note;
+    showSuggested(i);
     $("#vSrc").textContent = "Source: " + i.name + " · " + i.w + "×" + i.h + "px";
     var dl = $("#vDownload");
     dl.href = S.urls[i.id];
     dl.download = ((idx+1) + "-" + (i.label || i.name.replace(/\.[^.]+$/, ""))).replace(/[^\w\- ]+/g, "").trim().replace(/\s+/g, "-") + ({ "image/png":".png", "image/webp":".webp", "image/gif":".gif" }[i.mime] || ".jpg");
     openModal("viewer");
   }
+  // "Read receipt" is offered for items with stored PDF text; suggested fields are marked with a
+  // dashed border and a "suggested" tag until confirmed or edited.
+  function showSuggested(i){
+    var sug = cleanSuggested(i.suggested);
+    $("#vReadBox").hidden = !i.text;
+    $("#vSugg").hidden = !sug.length;
+    SUGGEST_FIELDS.forEach(function(f){
+      var on = sug.indexOf(f) >= 0, field = document.querySelector('#viewer .field[data-f="' + f + '"]');
+      field.classList.toggle("suggested", on);
+      field.querySelector(".sugg-tag").hidden = !on;
+    });
+  }
+  $("#vRead").addEventListener("click", function(){
+    var i = S.items[viewIdx];
+    if(!i || !i.text) return;
+    var r = applySuggestions(i, parseReceipt(i.text)), got = Object.keys(r.fields);
+    if(!got.length){
+      toast(SUGGEST_FIELDS.every(function(f){ return String(i[f]||"").trim(); }) ? "Merchant, date and amount are already filled in." : "Couldn't find anything to suggest in this page's text.", true);
+      return;
+    }
+    Object.assign(i, r.fields); i.suggested = r.suggested;
+    openViewer(viewIdx);
+    saveItemSoon(i); refreshTile(i);
+    toast("Suggested " + got.map(function(f){ return { label:"merchant", date:"date", amount:"amount" }[f]; }).join(", ") + ". Check them.");
+  });
+  $("#vConfirm").addEventListener("click", function(){
+    var i = S.items[viewIdx];
+    if(!i) return;
+    i.suggested = []; showSuggested(i); saveItemSoon(i);
+  });
   [["fLabel","label"],["fDate","date"],["fAmount","amount"],["fCat","category"],["fNote","note"]].forEach(function(p){
     $("#"+p[0]).addEventListener("input", function(e){
       var i = S.items[viewIdx];
       if(!i) return;
       i[p[1]] = e.target.value;
+      if(i.suggested && i.suggested.indexOf(p[1]) >= 0){ i.suggested = i.suggested.filter(function(f){ return f !== p[1]; }); showSuggested(i); }
       saveItemSoon(i);
       refreshTile(i);
     });
