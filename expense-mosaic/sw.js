@@ -4,7 +4,7 @@
 // deleted on activate. Each version is served whole, so files from different releases never mix.
 // A new version waits until the page asks it to take over (its "new version" banner), so a
 // release never swaps out under a page that is still running the old code.
-const VERSION = 'expense-mosaic-57a8ed09aa38';
+const VERSION = 'expense-mosaic-313207c46cd3';
 const ASSETS = [
   './',
   'index.html',
